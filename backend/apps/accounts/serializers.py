@@ -1,5 +1,5 @@
 from rest_framework import serializers
-from django.contrib.auth import get_user_model
+from django.contrib.auth import get_user_model, authenticate
 from django.contrib.auth.password_validation import validate_password
 from .models import Role, Permission
 
@@ -14,51 +14,64 @@ class PermissionSerializer(serializers.ModelSerializer):
 
 
 class RoleSerializer(serializers.ModelSerializer):
-    permissions = PermissionSerializer(many=True, read_only=True)
-    permission_ids = serializers.ListField(
-        child=serializers.IntegerField(),
-        write_only=True,
+    permissions = serializers.PrimaryKeyRelatedField(
+        queryset=Permission.objects.all(),
+        many=True,
         required=False
     )
+    permissions_detail = PermissionSerializer(source='permissions', many=True, read_only=True)
     
     class Meta:
         model = Role
-        fields = ['id', 'name', 'code', 'description', 'tenant', 'is_system', 'permissions', 'permission_ids', 'created_at', 'updated_at']
+        fields = [
+            'id', 'name', 'code', 'description', 'tenant', 'is_system',
+            'permissions', 'permissions_detail', 'created_at', 'updated_at'
+        ]
         read_only_fields = ['id', 'created_at', 'updated_at', 'is_system']
     
     def create(self, validated_data):
-        permission_ids = validated_data.pop('permission_ids', [])
+        permissions = validated_data.pop('permissions', [])
         role = Role.objects.create(**validated_data)
-        if permission_ids:
-            role.permissions.set(permission_ids)
+        if permissions:
+            role.permissions.set(permissions)
         return role
     
     def update(self, instance, validated_data):
-        permission_ids = validated_data.pop('permission_ids', None)
+        permissions = validated_data.pop('permissions', None)
+        
+        update_fields = []
         for attr, value in validated_data.items():
-            setattr(instance, attr, value)
-        instance.save()
-        if permission_ids is not None:
-            instance.permissions.set(permission_ids)
+            if getattr(instance, attr) != value:
+                setattr(instance, attr, value)
+                update_fields.append(attr)
+        
+        if update_fields:
+            instance.save(update_fields=update_fields)
+        else:
+            instance.save()
+        
+        if permissions is not None:
+            instance.permissions.set(permissions)
+        
         return instance
 
 
 class UserSerializer(serializers.ModelSerializer):
-    roles = RoleSerializer(many=True, read_only=True)
-    role_ids = serializers.ListField(
-        child=serializers.IntegerField(),
-        write_only=True,
+    roles = serializers.PrimaryKeyRelatedField(
+        queryset=Role.objects.all(),
+        many=True,
         required=False
     )
+    roles_detail = RoleSerializer(source='roles', many=True, read_only=True)
     password = serializers.CharField(write_only=True, required=False, validators=[validate_password])
     confirm_password = serializers.CharField(write_only=True, required=False)
     
     class Meta:
         model = User
         fields = [
-            'id', 'username', 'email', 'first_name', 'last_name', 'phone', 
-            'avatar', 'tenant', 'roles', 'role_ids', 'is_tenant_admin', 
-            'is_active', 'is_staff', 'password', 'confirm_password', 
+            'id', 'username', 'email', 'first_name', 'last_name', 'phone',
+            'avatar', 'tenant', 'roles', 'roles_detail', 'is_tenant_admin',
+            'is_active', 'is_staff', 'password', 'confirm_password',
             'date_joined', 'last_login', 'created_at', 'updated_at'
         ]
         read_only_fields = ['id', 'date_joined', 'last_login', 'created_at', 'updated_at']
@@ -70,7 +83,7 @@ class UserSerializer(serializers.ModelSerializer):
         return attrs
     
     def create(self, validated_data):
-        role_ids = validated_data.pop('role_ids', [])
+        roles = validated_data.pop('roles', [])
         validated_data.pop('confirm_password', None)
         password = validated_data.pop('password', None)
         
@@ -79,26 +92,39 @@ class UserSerializer(serializers.ModelSerializer):
             user.set_password(password)
             user.save()
         
-        if role_ids:
-            user.roles.set(role_ids)
+        if roles:
+            user.roles.set(roles)
         
         return user
     
     def update(self, instance, validated_data):
-        role_ids = validated_data.pop('role_ids', None)
+        roles = validated_data.pop('roles', None)
         validated_data.pop('confirm_password', None)
         password = validated_data.pop('password', None)
         
+        update_fields = []
         for attr, value in validated_data.items():
-            setattr(instance, attr, value)
+            if getattr(instance, attr) != value:
+                setattr(instance, attr, value)
+                update_fields.append(attr)
         
+        password_updated = False
         if password:
             instance.set_password(password)
+            password_updated = True
         
-        instance.save()
+        if update_fields or password_updated:
+            if update_fields and password_updated:
+                update_fields.append('password')
+            if update_fields:
+                instance.save(update_fields=update_fields)
+            else:
+                instance.save()
+        else:
+            instance.save()
         
-        if role_ids is not None:
-            instance.roles.set(role_ids)
+        if roles is not None:
+            instance.roles.set(roles)
         
         return instance
 
@@ -141,13 +167,23 @@ class UserRegisterSerializer(serializers.ModelSerializer):
 
 
 class ChangePasswordSerializer(serializers.Serializer):
-    old_password = serializers.CharField(required=True)
-    new_password = serializers.CharField(required=True, validators=[validate_password])
-    confirm_password = serializers.CharField(required=True)
+    old_password = serializers.CharField(required=True, write_only=True)
+    new_password = serializers.CharField(required=True, write_only=True, validators=[validate_password])
+    confirm_password = serializers.CharField(required=True, write_only=True)
+    
+    def validate_old_password(self, value):
+        user = self.context.get('request').user if self.context.get('request') else None
+        if user and not user.check_password(value):
+            raise serializers.ValidationError('旧密码错误')
+        return value
     
     def validate(self, attrs):
         if attrs['new_password'] != attrs['confirm_password']:
-            raise serializers.ValidationError({"new_password": "新密码确认不匹配"})
+            raise serializers.ValidationError({"confirm_password": "新密码确认不匹配"})
+        
+        if attrs['old_password'] == attrs['new_password']:
+            raise serializers.ValidationError({"new_password": "新密码不能与旧密码相同"})
+        
         return attrs
 
 
