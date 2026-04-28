@@ -20,4 +20,7 @@ urlpatterns = [
     
     path('status/', views.engine_status, name='engine-status'),
     path('statistics/', views.decision_statistics, name='decision-statistics'),
+    
+    path('config/', views.get_configuration, name='get-config'),
+    path('config/update/', views.update_configuration, name='update-config'),
 ]
