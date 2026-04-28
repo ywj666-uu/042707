@@ -13,3 +13,16 @@ redis==5.0.1
 psycopg2-binary==2.9.9
 Pillow==10.1.0
 drf-yasg==1.21.7
+
+torch>=2.0.0
+transformers>=4.35.0
+sentence-transformers>=2.2.0
+faiss-cpu>=1.7.4
+pgvector>=0.2.0
+optuna>=3.4.0
+xgboost>=2.0.0
+lightgbm>=4.2.0
+scipy>=1.11.0
+networkx>=3.0
+matplotlib>=3.8.0
+seaborn>=0.13.0

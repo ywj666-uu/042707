@@ -29,6 +29,7 @@ INSTALLED_APPS = [
     'apps.customers',
     'apps.billing',
     'apps.recommendations',
+    'apps.ai_engine',
 ]
 
 MIDDLEWARE = [
