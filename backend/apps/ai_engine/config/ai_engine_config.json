@@ -1,0 +1,143 @@
+{
+  "churn_prediction": {
+    "risk_thresholds": {
+      "critical": 70,
+      "high": 50,
+      "medium": 30,
+      "low": 0
+    },
+    "rule_based_weights": {
+      "contract_very_close": 30,
+      "contract_close": 20,
+      "contract_medium": 10,
+      "no_booking_60d": 25,
+      "no_booking_30d": 15,
+      "trend_declining": 20,
+      "trend_stable": 5,
+      "rating_low": 20,
+      "rating_medium": 10,
+      "no_auto_renewal": 15
+    },
+    "hybrid_weights": {
+      "bayesian": 0.7,
+      "rule_based": 0.3
+    },
+    "feature_extraction": {
+      "max_days_since_booking": 180,
+      "max_bookings": 50,
+      "booking_window_days": 90
+    }
+  },
+  "retention_actions": {
+    "default_actions": [
+      {
+        "action": "紧急挽留",
+        "description": "立即联系，提供定制化挽留方案",
+        "priority": 1,
+        "risk_level": "critical"
+      },
+      {
+        "action": "主动联系",
+        "description": "销售跟进，了解需求",
+        "priority": 2,
+        "risk_level": "high"
+      },
+      {
+        "action": "定期维护",
+        "description": "定期回访，保持关系",
+        "priority": 3,
+        "risk_level": "medium"
+      },
+      {
+        "action": "常规维护",
+        "description": "保持现有服务水平",
+        "priority": 4,
+        "risk_level": "low"
+      }
+    ],
+    "discount_levels": [
+      {
+        "discount": 0.20,
+        "min_churn_prob": 70,
+        "description": "20%特别折扣"
+      },
+      {
+        "discount": 0.15,
+        "min_churn_prob": 50,
+        "description": "15%挽留折扣"
+      },
+      {
+        "discount": 0.10,
+        "min_churn_prob": 30,
+        "description": "10%会员折扣"
+      },
+      {
+        "discount": 0.05,
+        "min_churn_prob": 15,
+        "description": "5%常规折扣"
+      }
+    ]
+  },
+  "pricing": {
+    "discount_levels": [
+      {
+        "discount": 0,
+        "label": "原价",
+        "description": "无折扣"
+      },
+      {
+        "discount": 0.05,
+        "label": "会员特惠价",
+        "description": "5%折扣"
+      },
+      {
+        "discount": 0.10,
+        "label": "季度优惠价",
+        "description": "10%折扣"
+      },
+      {
+        "discount": 0.15,
+        "label": "半年特惠价",
+        "description": "15%折扣"
+      },
+      {
+        "discount": 0.20,
+        "label": "年度续约价",
+        "description": "20%折扣"
+      }
+    ],
+    "default_renewal_probability": 70.0
+  },
+  "reinforcement_learning": {
+    "dqn": {
+      "learning_rate": 0.001,
+      "gamma": 0.99,
+      "epsilon_start": 1.0,
+      "epsilon_end": 0.01,
+      "epsilon_decay": 0.995,
+      "target_update_frequency": 100,
+      "batch_size": 64,
+      "memory_size": 10000
+    },
+    "environment": {
+      "low_churn_threshold": 0.3,
+      "high_churn_threshold": 0.6,
+      "discount_factor": 0.10,
+      "renewal_base_probability": 0.7
+    },
+    "reward": {
+      "renewal_success": 100,
+      "renewal_failure": -50,
+      "discount_penalty": -10
+    }
+  },
+  "bayesian_network": {
+    "default_probabilities": {
+      "churn": {
+        "low": 0.30,
+        "medium": 0.50,
+        "high": 0.70
+      }
+    }
+  }
+}
