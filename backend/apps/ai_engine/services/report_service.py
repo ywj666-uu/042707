@@ -1,10 +1,11 @@
 import logging
 from datetime import date, datetime, timedelta
-from typing import Dict, List, Any, Optional, Tuple
+from typing import Dict, List, Any, Optional, Tuple, DefaultDict
+from collections import defaultdict
 from decimal import Decimal
 
 from django.db import models
-from django.db.models import F, Sum, Count, Avg, Max, Min, Value, Q, ExpressionWrapper
+from django.db.models import F, Sum, Count, Avg, Max, Min, Value, Q, ExpressionWrapper, Window
 from django.db.models.fields import FloatField, IntegerField, DecimalField
 from django.db.models.functions import Cast, Coalesce, Extract, ExtractDay
 from django.utils import timezone
@@ -13,6 +14,8 @@ logger = logging.getLogger(__name__)
 
 
 class ReportService:
+    _duration_cache = {}
+    
     def __init__(self):
         self._cache = {}
     
@@ -22,6 +25,48 @@ class ReportService:
             (Extract('end_time', 'epoch') - Extract('start_time', 'epoch')) / 3600.0,
             output_field=FloatField()
         )
+    
+    @classmethod
+    def _calculate_duration_in_hours(cls, start_time: datetime, end_time: datetime) -> float:
+        if end_time <= start_time:
+            return 0.0
+        delta = end_time - start_time
+        return delta.total_seconds() / 3600.0
+    
+    @classmethod
+    def _calculate_rolling_average(
+        cls,
+        daily_stats: List[Dict[str, Any]],
+        date_index: int,
+        window_days: int,
+        date_key: str = 'booking_date',
+        value_key: str = 'total_hours'
+    ) -> float:
+        if not daily_stats or date_index < 0:
+            return 0.5
+        
+        target_date = daily_stats[date_index][date_key]
+        if isinstance(target_date, str):
+            target_date = date.fromisoformat(target_date)
+        
+        start_date = target_date - timedelta(days=window_days)
+        total_hours = 0.0
+        count_days = 0
+        
+        for i in range(max(0, date_index - window_days), date_index + 1):
+            stat = daily_stats[i]
+            stat_date = stat[date_key]
+            if isinstance(stat_date, str):
+                stat_date = date.fromisoformat(stat_date)
+            
+            if start_date <= stat_date <= target_date:
+                total_hours += stat.get(value_key, 0.0) or 0.0
+                count_days += 1
+        
+        max_possible_hours = window_days * 24.0
+        if max_possible_hours > 0:
+            return min(1.0, total_hours / max_possible_hours)
+        return 0.5
     
     @classmethod
     def get_utilization_report(
@@ -327,6 +372,9 @@ class ReportService:
         
         spaces = list(spaces_qs.values('id', 'name', 'space_type'))
         
+        if not spaces:
+            return [], {}
+        
         status_filter = Q(
             status__in=[
                 Booking.STATUS_CONFIRMED,
@@ -335,14 +383,14 @@ class ReportService:
             ]
         )
         date_filter = Q(
-            start_time__date__gte=start_date,
+            start_time__date__gte=start_date - timedelta(days=30),
             start_time__date__lte=end_date
         )
         space_filter = Q(space__id__in=[s['id'] for s in spaces])
         
         duration_expr = cls._get_duration_expression()
         
-        daily_stats = Booking.objects.filter(
+        all_daily_stats = Booking.objects.filter(
             space_filter & status_filter & date_filter
         ).annotate(
             booking_date=Cast('start_time', models.DateField())
@@ -362,11 +410,9 @@ class ReportService:
             )
         ).order_by('space_id', 'booking_date')
         
-        daily_data_by_space = {}
-        for stat in daily_stats:
+        daily_data_by_space: DefaultDict[int, List[Dict]] = defaultdict(list)
+        for stat in all_daily_stats:
             space_id = stat['space_id']
-            if space_id not in daily_data_by_space:
-                daily_data_by_space[space_id] = []
             daily_data_by_space[space_id].append(stat)
         
         training_data = []
@@ -376,34 +422,56 @@ class ReportService:
             space_id = space['id']
             space_daily = daily_data_by_space.get(space_id, [])
             
-            total_bookings = sum(d['bookings_count'] for d in space_daily)
-            total_hours = sum(d['total_hours'] or 0.0 for d in space_daily)
+            space_daily.sort(key=lambda x: x['booking_date'])
+            
+            space_daily_filtered = []
+            for stat in space_daily:
+                booking_date = stat['booking_date']
+                if isinstance(booking_date, str):
+                    booking_date = date.fromisoformat(booking_date)
+                if start_date <= booking_date <= end_date:
+                    space_daily_filtered.append(stat)
+            
+            total_bookings = sum(d['bookings_count'] for d in space_daily_filtered)
+            total_hours = sum(d.get('total_hours', 0.0) or 0.0 for d in space_daily_filtered)
             
             space_summaries[space_id] = {
                 'space_name': space['name'],
                 'space_type': space['space_type'],
                 'total_bookings': total_bookings,
                 'total_hours': round(total_hours, 2),
-                'days_with_data': len(space_daily)
+                'days_with_data': len(space_daily_filtered)
             }
             
-            for daily_stat in space_daily:
+            for date_idx, daily_stat in enumerate(space_daily):
                 booking_date = daily_stat['booking_date']
                 date_obj = booking_date if isinstance(booking_date, date) else date.fromisoformat(str(booking_date))
+                
+                if date_obj < start_date or date_obj > end_date:
+                    continue
                 
                 day_of_week = date_obj.weekday()
                 is_weekend = day_of_week >= 5
                 is_month_end = date_obj.day >= 25
                 is_month_start = date_obj.day <= 5
                 
-                avg_7d = cls.calculate_historical_utilization(
-                    space_id, date_obj, 7
-                )
-                avg_30d = cls.calculate_historical_utilization(
-                    space_id, date_obj, min(30, days_back)
+                avg_7d = cls._calculate_rolling_average(
+                    space_daily,
+                    date_idx,
+                    7,
+                    'booking_date',
+                    'total_hours'
                 )
                 
-                capacity_utilization = min(1.0, (daily_stat['total_hours'] or 0.0) / 24.0)
+                avg_30d = cls._calculate_rolling_average(
+                    space_daily,
+                    date_idx,
+                    min(30, days_back),
+                    'booking_date',
+                    'total_hours'
+                )
+                
+                capacity_utilization = min(1.0, (daily_stat.get('total_hours', 0.0) or 0.0) / 24.0)
                 utilization_rate = min(1.0, daily_stat['bookings_count'] / max(1.0, capacity_utilization * 10))
                 
                 training_sample = {
@@ -424,6 +492,8 @@ class ReportService:
                 }
                 
                 training_data.append(training_sample)
+        
+        logger.info(f"Generated {len(training_data)} training samples with 0 additional queries (rolling avg in memory)")
         
         return training_data, space_summaries
     
@@ -470,6 +540,13 @@ class ReportService:
             'space', 'customer'
         ).order_by('start_time')
         
+        space_info_by_id = {
+            space.id: {
+                'hourly_rate': float(space.hourly_rate) if space.hourly_rate else 100.0
+            }
+            for space in spaces
+        }
+        
         training_data = []
         
         for booking in bookings_qs:
@@ -480,11 +557,13 @@ class ReportService:
             
             actual_price = float(booking.total_amount) if booking.total_amount else 0.0
             
-            base_rate = float(booking.hourly_rate) if booking.hourly_rate else (
-                float(booking.space.hourly_rate) if booking.space.hourly_rate else 100.0
-            )
+            if booking.hourly_rate:
+                base_rate = float(booking.hourly_rate)
+            else:
+                space_info = space_info_by_id.get(booking.space_id, {'hourly_rate': 100.0})
+                base_rate = space_info['hourly_rate']
             
-            duration_hours = (booking.end_time - booking.start_time).total_seconds() / 3600
+            duration_hours = cls._calculate_duration_in_hours(booking.start_time, booking.end_time)
             
             training_sample = {
                 'space_id': booking.space_id,
