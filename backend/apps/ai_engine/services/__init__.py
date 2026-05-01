@@ -46,6 +46,9 @@ from .model_repository import (
     ModelRepository, ModelType, ModelMetadata, ModelStorageFormat,
     model_repository, get_model_repository
 )
+from .report_service import (
+    ReportService, report_service, get_report_service
+)
 
 __all__ = [
     'IDecisionEngine', 'IChurnPredictionEngine', 'IPricingEngine',
@@ -73,5 +76,6 @@ __all__ = [
     'PricingNetwork', 'PricingFeatureExtractor', 'NeuralPricingEngine',
     'neural_pricing_engine',
     'ModelRepository', 'ModelType', 'ModelMetadata', 'ModelStorageFormat',
-    'model_repository', 'get_model_repository'
+    'model_repository', 'get_model_repository',
+    'ReportService', 'report_service', 'get_report_service'
 ]
