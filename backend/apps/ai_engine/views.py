@@ -2,10 +2,11 @@ from rest_framework import viewsets, status
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
-from django.db.models import Count, Avg
+from django.db.models import Count, Avg, Sum
 from django.utils import timezone
-from datetime import date
-from typing import Dict, Any
+from datetime import date, timedelta
+from typing import Dict, Any, List
+import logging
 
 from .models import (
     DecisionScenario, BayesianNetwork, RLAgent, 
@@ -19,9 +20,16 @@ from .serializers import (
 )
 from .services import (
     hybrid_decision_engine,
-    get_config, get_feature_extractor
+    get_config, get_feature_extractor,
+    utilization_predictor, neural_pricing_engine,
+    model_repository, get_model_repository,
+    ForecastHorizon, ModelType, ModelStorageFormat
 )
 from apps.customers.models import Customer
+from apps.spaces.models import Space
+from apps.bookings.models import Booking
+
+logger = logging.getLogger(__name__)
 
 
 class DecisionScenarioViewSet(viewsets.ModelViewSet):
@@ -423,6 +431,9 @@ def train_rl_agents(request):
 @api_view(['GET'])
 def engine_status(request):
     config = get_config()
+    repo = get_model_repository()
+    
+    model_stats = repo.get_statistics()
     
     return Response({
         'bayesian_network': {
@@ -434,9 +445,15 @@ def engine_status(request):
             'algorithms': ['dqn'],
             'total_steps': hybrid_decision_engine.pricing_engine._dqn_agent.total_steps
         },
-        'hybrid_engine': {
-            'status': 'ready'
+        'utilization_prediction': {
+            'status': 'ready' if utilization_predictor._is_trained else 'not_trained',
+            'device': str(utilization_predictor._device)
         },
+        'dynamic_pricing': {
+            'status': 'ready' if neural_pricing_engine._is_trained else 'not_trained',
+            'device': str(neural_pricing_engine._device)
+        },
+        'model_repository': model_stats,
         'configuration': {
             'churn_hybrid_weights': config.get('churn_prediction.hybrid_weights', {}),
             'pricing_discount_levels': config.get('pricing.discount_levels', []),
@@ -487,6 +504,335 @@ def update_configuration(request):
         config.set(key, value)
     
     return Response({'status': 'success', 'message': 'Configuration updated'})
+
+
+@api_view(['POST'])
+def predict_space_utilization(request):
+    """预测工位利用率"""
+    space_id = request.data.get('space_id')
+    days_ahead = request.data.get('days_ahead', 7)
+    historical_data = request.data.get('historical_data', {})
+    
+    if not space_id:
+        return Response(
+            {'error': 'space_id is required'},
+            status=status.HTTP_400_BAD_REQUEST
+        )
+    
+    try:
+        space = Space.objects.get(id=space_id)
+    except Space.DoesNotExist:
+        return Response(
+            {'error': f'Space with id {space_id} not found'},
+            status=status.HTTP_404_NOT_FOUND
+        )
+    
+    try:
+        forecast = utilization_predictor.predict(
+            space_id=space_id,
+            features={
+                'start_date': timezone.now(),
+                'historical_data': historical_data
+            },
+            horizon=ForecastHorizon.DAILY,
+            days_ahead=days_ahead
+        )
+        
+        forecast_data = [
+            {
+                'date': f.forecast_date,
+                'utilization_rate': f.utilization_rate,
+                'confidence': f.confidence,
+                'trend': f.trend,
+                'seasonality': f.seasonality,
+                'features': f.features
+            }
+            for f in forecast
+        ]
+        
+        return Response({
+            'status': 'success',
+            'space_id': space_id,
+            'space_name': space.name,
+            'forecast_days': days_ahead,
+            'forecast': forecast_data
+        })
+        
+    except Exception as e:
+        logger.error(f"Error predicting utilization: {e}")
+        return Response(
+            {'error': str(e)},
+            status=status.HTTP_500_INTERNAL_SERVER_ERROR
+        )
+
+
+@api_view(['POST'])
+def optimize_space_pricing(request):
+    """优化工位定价"""
+    space_id = request.data.get('space_id')
+    base_rate = request.data.get('base_rate')
+    features = request.data.get('features', {})
+    booking_type = request.data.get('booking_type', 'hourly')
+    constraints = request.data.get('constraints', {})
+    
+    if not space_id:
+        return Response(
+            {'error': 'space_id is required'},
+            status=status.HTTP_400_BAD_REQUEST
+        )
+    
+    try:
+        space = Space.objects.get(id=space_id)
+    except Space.DoesNotExist:
+        return Response(
+            {'error': f'Space with id {space_id} not found'},
+            status=status.HTTP_404_NOT_FOUND
+        )
+    
+    if base_rate is None:
+        if booking_type == 'hourly':
+            base_rate = float(space.hourly_rate) if space.hourly_rate else 50.0
+        elif booking_type == 'daily':
+            base_rate = float(space.daily_rate) if space.daily_rate else 300.0
+        else:
+            base_rate = float(space.monthly_rate) if space.monthly_rate else 5000.0
+    
+    try:
+        if constraints.get('optimize_all', False):
+            recommendations = neural_pricing_engine.optimize(
+                space_id=space_id,
+                features=features,
+                constraints={
+                    'base_rate': base_rate,
+                    'min_discount': constraints.get('min_discount', 0.0),
+                    'max_discount': constraints.get('max_discount', 0.5),
+                    'booking_type': booking_type
+                }
+            )
+            
+            return Response({
+                'status': 'success',
+                'space_id': space_id,
+                'space_name': space.name,
+                'base_rate': base_rate,
+                'recommendations': [
+                    {
+                        'recommended_rate': r.recommended_rate,
+                        'discount_percentage': r.discount_percentage,
+                        'expected_occupancy': r.expected_occupancy,
+                        'expected_revenue': r.expected_revenue,
+                        'strategy': r.strategy,
+                        'reasoning': r.reasoning,
+                        'confidence': r.confidence
+                    }
+                    for r in recommendations
+                ]
+            })
+        else:
+            recommendation = neural_pricing_engine.recommend_price(
+                space_id=space_id,
+                features=features,
+                base_rate=base_rate,
+                booking_type=booking_type
+            )
+            
+            return Response({
+                'status': 'success',
+                'space_id': space_id,
+                'space_name': space.name,
+                'base_rate': base_rate,
+                'booking_type': booking_type,
+                'recommendation': {
+                    'recommended_rate': recommendation.recommended_rate,
+                    'discount_percentage': recommendation.discount_percentage,
+                    'expected_occupancy': recommendation.expected_occupancy,
+                    'expected_revenue': recommendation.expected_revenue,
+                    'strategy': recommendation.strategy,
+                    'reasoning': recommendation.reasoning,
+                    'confidence': recommendation.confidence
+                }
+            })
+            
+    except Exception as e:
+        logger.error(f"Error optimizing pricing: {e}")
+        return Response(
+            {'error': str(e)},
+            status=status.HTTP_500_INTERNAL_SERVER_ERROR
+        )
+
+
+@api_view(['GET'])
+def list_models(request):
+    """列出所有模型"""
+    model_type = request.query_params.get('model_type')
+    model_name = request.query_params.get('model_name')
+    status_filter = request.query_params.get('status')
+    
+    try:
+        models = model_repository.list_models(
+            model_type=model_type,
+            model_name=model_name,
+            status=status_filter
+        )
+        
+        return Response({
+            'status': 'success',
+            'models': models,
+            'total': len(models)
+        })
+        
+    except Exception as e:
+        logger.error(f"Error listing models: {e}")
+        return Response(
+            {'error': str(e)},
+            status=status.HTTP_500_INTERNAL_SERVER_ERROR
+        )
+
+
+@api_view(['GET'])
+def get_model_info(request, model_id):
+    """获取模型详细信息"""
+    try:
+        model_info = model_repository.get_model_info(model_id)
+        
+        if not model_info:
+            return Response(
+                {'error': f'Model with id {model_id} not found'},
+                status=status.HTTP_404_NOT_FOUND
+            )
+        
+        return Response({
+            'status': 'success',
+            'model_info': model_info
+        })
+        
+    except Exception as e:
+        logger.error(f"Error getting model info: {e}")
+        return Response(
+            {'error': str(e)},
+            status=status.HTTP_500_INTERNAL_SERVER_ERROR
+        )
+
+
+@api_view(['POST'])
+def archive_model(request, model_id):
+    """归档模型"""
+    try:
+        success = model_repository.archive_model(model_id)
+        
+        if success:
+            return Response({
+                'status': 'success',
+                'message': f'Model {model_id} archived successfully'
+            })
+        else:
+            return Response(
+                {'error': f'Model with id {model_id} not found'},
+                status=status.HTTP_404_NOT_FOUND
+            )
+            
+    except Exception as e:
+        logger.error(f"Error archiving model: {e}")
+        return Response(
+            {'error': str(e)},
+            status=status.HTTP_500_INTERNAL_SERVER_ERROR
+        )
+
+
+@api_view(['DELETE'])
+def delete_model(request, model_id):
+    """删除模型"""
+    try:
+        success = model_repository.delete_model(model_id)
+        
+        if success:
+            return Response({
+                'status': 'success',
+                'message': f'Model {model_id} deleted successfully'
+            })
+        else:
+            return Response(
+                {'error': f'Model with id {model_id} not found'},
+                status=status.HTTP_404_NOT_FOUND
+            )
+            
+    except Exception as e:
+        logger.error(f"Error deleting model: {e}")
+        return Response(
+            {'error': str(e)},
+            status=status.HTTP_500_INTERNAL_SERVER_ERROR
+        )
+
+
+@api_view(['GET'])
+def get_latest_model(request, model_name):
+    """获取最新版本的模型"""
+    try:
+        latest_model = model_repository.get_latest_version(model_name)
+        
+        if latest_model:
+            return Response({
+                'status': 'success',
+                'model': latest_model.to_dict()
+            })
+        else:
+            return Response(
+                {'error': f'No model found with name {model_name}'},
+                status=status.HTTP_404_NOT_FOUND
+            )
+            
+    except Exception as e:
+        logger.error(f"Error getting latest model: {e}")
+        return Response(
+            {'error': str(e)},
+            status=status.HTTP_500_INTERNAL_SERVER_ERROR
+        )
+
+
+@api_view(['POST'])
+def trigger_task(request):
+    """触发异步任务"""
+    from .tasks import (
+        update_utilization_models,
+        retrain_pricing_models,
+        generate_daily_reports,
+        check_model_degradation,
+        train_and_evolve_models
+    )
+    
+    task_name = request.data.get('task_name')
+    task_params = request.data.get('params', {})
+    
+    task_map = {
+        'update_utilization_models': update_utilization_models,
+        'retrain_pricing_models': retrain_pricing_models,
+        'generate_daily_reports': generate_daily_reports,
+        'check_model_degradation': check_model_degradation,
+        'train_and_evolve_models': train_and_evolve_models
+    }
+    
+    if task_name not in task_map:
+        return Response(
+            {'error': f'Unknown task: {task_name}. Available tasks: {list(task_map.keys())}'},
+            status=status.HTTP_400_BAD_REQUEST
+        )
+    
+    try:
+        task = task_map[task_name].delay(**task_params)
+        
+        return Response({
+            'status': 'queued',
+            'task_id': task.id,
+            'task_name': task_name,
+            'message': f'Task {task_name} has been queued'
+        })
+        
+    except Exception as e:
+        logger.error(f"Error triggering task: {e}")
+        return Response(
+            {'error': str(e)},
+            status=status.HTTP_500_INTERNAL_SERVER_ERROR
+        )
 
 
 def _get_recommended_action(risk_level: str) -> str:
